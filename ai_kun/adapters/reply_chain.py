@@ -19,7 +19,48 @@ def can_search_history(channel, user) -> bool:
     permissions = permissions_for(user)
     return getattr(permissions, "view_channel", False) is True and (
         getattr(permissions, "read_message_history", False) is True
+    ) and (
+        not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)) or permissions.connect
     )
+
+
+def history_access_for(channel, user, guild):
+    if channel is None or user is None or not isinstance(guild, discord.Guild):
+        return None
+    checked = {}
+
+    async def visible(channel_id):
+        if channel_id in checked:
+            return checked[channel_id]
+        if str(channel.id) == channel_id:
+            return can_search_history(channel, user)
+        target = guild.get_channel_or_thread(int(channel_id))
+        if target is None:
+            try:
+                target = await guild.fetch_channel(int(channel_id))
+            except discord.HTTPException:
+                checked[channel_id] = False
+                return False
+        source = target.parent if isinstance(target, discord.Thread) else target
+        destination = channel.parent if isinstance(channel, discord.Thread) else channel
+        allowed = False
+        if (
+            source is not None and destination is not None and can_search_history(target, user)
+            and not (isinstance(target, discord.Thread) and target.is_private())
+            and (not getattr(source, "is_nsfw", lambda: False)() or getattr(destination, "is_nsfw", lambda: False)())
+        ):
+            # A posted answer must only quote channels visible to the reply's audience.
+            allowed = source.overwrites == destination.overwrites or (
+                can_search_history(source, guild.default_role)
+                and not any(
+                    rule.view_channel is False or rule.read_message_history is False
+                    for rule in source.overwrites.values()
+                )
+            )
+        checked[channel_id] = allowed
+        return allowed
+
+    return visible
 
 
 def reply_id(message) -> str | None:
@@ -126,5 +167,5 @@ async def collect_reply_chain(message, first_target, first_stop_reason=None, *, 
         images=images,
         stickers=tuple(sticker_record(sticker) for sticker in getattr(message, "stickers", ())),
         author=author_context(getattr(message, "author", None)),
-        can_search_history=can_search_history(message.channel, getattr(message, "author", None)),
+        history_access=history_access_for(message.channel, getattr(message, "author", None), message.guild),
     )

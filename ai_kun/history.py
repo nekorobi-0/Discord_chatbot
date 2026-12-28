@@ -130,7 +130,7 @@ class DiscordHistoryAPI:
         self.token = token
         self.limiter = limiter or DiscordRateLimiter()
 
-    async def get(self, resource, *, messages=False, after=None, before=None, limit=100, expect_list=False, params=None):
+    async def get(self, resource, *, messages=False, after=None, before=None, around=None, limit=100, expect_list=False, params=None):
         """チャンネルIDまたはDiscord APIパス（例: guilds/<id>/channels）へのGET。"""
         route = "messages" if messages else "resource"
         channel_id = resource
@@ -145,8 +145,12 @@ class DiscordHistoryAPI:
                 params["after"] = str(after)
             if before is not None:
                 params["before"] = str(before)
+            if around is not None:
+                params["around"] = str(around)
         major = str(channel_id)
         parts = str(resource).split("/")
+        if len(parts) == 4 and parts[0] == "guilds" and parts[2:] == ["messages", "search"]:
+            route, major = "guild_search", parts[1]
         if len(parts) == 4 and parts[0] == "channels" and parts[2] == "messages":
             # メッセージIDをmajorにすると、同一チャンネルでも別bucketになってしまう。
             route, major = "message", parts[1]
@@ -190,7 +194,7 @@ class DiscordHistoryAPI:
             if response.status_code >= 500:
                 self.limiter.defer(route, major, 2**attempt, True)
                 continue
-            if response.status_code != 200:
+            if response.status_code != 200 and not (route == "guild_search" and response.status_code == 202):
                 raise UpstreamError("Discord履歴取得")
             try:
                 data = response.json()

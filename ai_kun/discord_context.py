@@ -1,9 +1,12 @@
 """今回のDiscord発言と返信チェーンの文脈。会話をリクエスト間では保持しない。"""
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 KEYWORD_TOOL = "discord_search_messages"
+HistoryAccess = Callable[[str], Awaitable[bool]]
+keyword_scope: ContextVar[tuple[HistoryAccess, str] | None] = ContextVar("keyword_scope", default=None)
 
 
 @dataclass(frozen=True)
@@ -25,4 +28,4 @@ class DiscordContext:
     stickers: tuple[Mapping[str, object], ...] = ()
     author: Mapping[str, object] | None = None
     workspace_inputs: tuple[str, ...] = ()
-    can_search_history: bool = False
+    history_access: HistoryAccess | None = None

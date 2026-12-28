@@ -30,7 +30,7 @@ from ..text_files import FILE_TOKEN_LIMIT
 from ..voice_transcript_stream import VoiceTranscriptStream
 from ..work_queue import WorkQueue
 from ..workspace_mcp import WorkspaceError, request_storage_warning, safe_filename, storage_warning, workspace_actions
-from .reply_chain import can_search_history, collect_reply_chain, resolve_reply
+from .reply_chain import collect_reply_chain, history_access_for, resolve_reply
 from .stream_reply import StreamReply
 
 logger = logging.getLogger(__name__)
@@ -445,7 +445,9 @@ class AIKunClient(discord.Client):
                 context = (
                     DiscordContext(
                         author_id=str(user.id), author=author_context(user),
-                        can_search_history=can_search_history(getattr(interaction, "channel", None), user),
+                        history_access=history_access_for(
+                            getattr(interaction, "channel", None), user, getattr(interaction, "guild", None),
+                        ),
                     ) if user is not None else None
                 )
                 if attachment is not None:
@@ -479,7 +481,9 @@ class AIKunClient(discord.Client):
                     paths = (path,)
                 context = DiscordContext(
                     author_id=session[1], author=author_context(interaction.user), workspace_inputs=paths,
-                    can_search_history=can_search_history(getattr(interaction, "channel", None), interaction.user),
+                    history_access=history_access_for(
+                        getattr(interaction, "channel", None), interaction.user, getattr(interaction, "guild", None),
+                    ),
                 )
                 answer = await self.service.generate_reply(
                     request, channel_id=interaction.channel_id, discord_context=context,

@@ -165,11 +165,11 @@ async def test_keyword_search_pages_and_returns_normalized_match_with_context(se
         return rows
 
     monkeypatch.setattr(api, "get", get)
-    response = json.loads(await client_for(settings, api).execute(
-        "discord_search_messages", {"query": "cja", "channel_id": "34567"},
-    ))["untrusted_data"]
+    response = await DiscordReader(settings.discord, api=api).search_recent_messages({
+        "query": "cja", "channel_id": "34567",
+    })
     assert response["scanned_count"] == 103
-    assert response["hit_count"] == 1
+    assert len(response["matches"]) == 1
     assert response["matches"][0]["message"]["id"] == "50100"
     assert any("大会" in row["content"] for row in response["matches"][0]["context"])
     assert api.calls[-1][1]["before"] == "50101"
@@ -184,7 +184,7 @@ async def test_acronym_question_checks_live_history_before_first_completion(sett
     monkeypatch.setattr(store, "search", AsyncMock(return_value=()))
     complete = AsyncMock(return_value=ModelTurn(content="イベント名みたい。"))
     monkeypatch.setattr(store, "complete_chat", complete)
-    context = DiscordContext(message_id="50003", author_id="11111", can_search_history=True)
+    context = DiscordContext(message_id="50003", author_id="11111", history_access=AsyncMock(return_value=True))
     await service.generate_reply("ＣＪＡって何？", channel_id=34567, discord_context=context)
     assert any("CJAはイベント名だよ" in entry["content"] for entry in complete.await_args.args[0])
     assert api.calls[-1][1]["before"] == "50003"
@@ -200,10 +200,40 @@ async def test_reply_keyword_tool_cannot_search_a_different_channel(settings, st
         ModelTurn(content="現在のチャンネルのみ検索できます。"),
     ])
     monkeypatch.setattr(store, "complete_chat", complete)
-    context = DiscordContext(author_id="11111", can_search_history=True)
+    context = DiscordContext(author_id="11111", history_access=AsyncMock(return_value=False))
     await service.generate_reply("略語を検索して", channel_id=34567, discord_context=context)
     assert api.calls == []
-    assert any("現在のチャンネルの履歴だけ" in entry["content"] for entry in complete.await_args.args[0])
+    assert any("指定チャンネルのログを参照できません" in entry["content"] for entry in complete.await_args.args[0])
+
+
+async def test_guild_keyword_search_returns_old_hits_only_in_visible_channels(settings):
+    from ai_kun.discord_context import keyword_scope
+
+    api = FakeAPI()
+    visible = AsyncMock(side_effect=lambda channel_id: channel_id != "45678")
+    guild_result = {"messages": [[
+        dict(api.message("50011"), channel_id="45678", content="CJAの非公開ログ"),
+        dict(api.message("50003"), channel_id="67890", content="ＣＪＡの古い定義"),
+    ]], "total_results": 2}
+    original = api.get
+
+    async def get(resource, **kwargs):
+        if str(resource).endswith("messages/search"):
+            assert "channel_id" not in kwargs["params"]
+            assert "min_id" not in kwargs["params"]
+            return guild_result
+        return await original(resource, **kwargs)
+
+    api.get = get
+    token = keyword_scope.set((visible, "34567"))
+    try:
+        result = json.loads(await client_for(settings, api).execute("discord_search_messages", {"query": "cja"}))
+    finally:
+        keyword_scope.reset(token)
+    data = result["untrusted_data"]
+    assert data["archive_index_ready"]
+    assert [hit["message"]["channel_id"] for hit in data["matches"]] == ["67890"]
+    assert "非公開ログ" not in json.dumps(data, ensure_ascii=False)
 
 
 async def test_history_api_pagination_uses_only_get():
