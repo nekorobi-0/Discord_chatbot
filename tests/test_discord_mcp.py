@@ -82,6 +82,10 @@ async def test_real_mcp_initialize_list_and_read_messages(settings):
         ("discord_read_messages", {"channel_id": "34567", "limit": True}),
         ("discord_read_messages", {"channel_id": "34567", "method": "POST", "content": "send"}),
         ("discord_read_messages", {"channel_id": "34567", "before_message_id": "50001", "after_message_id": "50002"}),
+        ("discord_search_messages", {"query": "c j a", "keywords": ["大会"]}),
+        ("discord_search_messages", {"keywords": []}),
+        ("discord_search_messages", {"keywords": [" CJA ", "　"]}),
+        ("discord_search_messages", {"keywords": ["CJA", "大会"], "operator": "xor"}),
         ("discord_get_message", {"channel_id": "34567"}),
         ("discord_send_message", {"channel_id": "34567", "content": "send"}),
         ("discord_delete_message", {"channel_id": "34567", "message_id": "50001"}),
@@ -234,6 +238,71 @@ async def test_guild_keyword_search_returns_old_hits_only_in_visible_channels(se
     assert data["archive_index_ready"]
     assert [hit["message"]["channel_id"] for hit in data["matches"]] == ["67890"]
     assert "非公開ログ" not in json.dumps(data, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    "arguments, expected",
+    [
+        ({"keywords": ["ＣＪＡ", "大会"]}, ["50002"]),
+        ({"keywords": ["CJA", "大会"], "operator": "or"}, ["50003", "50002", "50001"]),
+        ({"query": "CJA 大会"}, []),
+    ],
+)
+async def test_guild_keyword_boolean_search_is_per_message_and_deduplicated(settings, arguments, expected):
+    from ai_kun.discord_context import keyword_scope
+
+    api = FakeAPI()
+    source = {
+        "50004": ("99999", "CJAも大会も書いてある非公開の発言"),
+        "50003": ("34567", "ＣＪＡの告知"),
+        "50002": ("45678", "大会で使うのはcjaです"),
+        "50001": ("34567", "次の大会"),
+    }
+    rows = [
+        dict(api.message(message_id), channel_id=channel, content=content)
+        for message_id, (channel, content) in source.items()
+    ]
+    original = api.get
+    queries = []
+
+    async def get(resource, **kwargs):
+        if str(resource).endswith("messages/search"):
+            query = kwargs["params"]["content"]
+            queries.append(query)
+            ids = {
+                "ＣＪＡ": {"50004", "50003", "50002"},
+                "CJA": {"50004", "50003", "50002"},
+                "大会": {"50004", "50002", "50001"},
+                "CJA 大会": {"50002"},
+            }[query]
+            return {"messages": [[row] for row in rows if row["id"] in ids], "total_results": len(ids)}
+        if kwargs.get("messages"):
+            return [row for row in rows if row["channel_id"] == resource]
+        return await original(resource, **kwargs)
+
+    api.get = get
+    token = keyword_scope.set((AsyncMock(side_effect=lambda target: target != "99999"), "34567"))
+    try:
+        result = json.loads(await client_for(settings, api).execute("discord_search_messages", arguments))
+    finally:
+        keyword_scope.reset(token)
+    data = result["untrusted_data"]
+    assert [hit["message"]["id"] for hit in data["matches"]] == expected
+    assert data["archive_index_ready"]
+    assert set(queries) == set(arguments.get("keywords") or [arguments["query"]])
+
+
+async def test_recent_keyword_search_applies_boolean_filter(settings):
+    api = FakeAPI(count=3)
+    original = api.message
+    content = {"50002": "大会の予定、CJAにも共有", "50001": "大会だけ", "50000": "無関係"}
+    api.message = lambda message_id: dict(original(message_id), content=content[message_id])
+    reader = DiscordReader(settings.discord, api=api)
+    args = {"channel_id": "34567", "keywords": ["cja", "大会"]}
+    both = await reader.search_recent_messages(args)
+    either = await reader.search_recent_messages({**args, "operator": "or"})
+    assert [hit["message"]["id"] for hit in both["matches"]] == ["50002"]
+    assert [hit["message"]["id"] for hit in either["matches"]] == ["50002", "50001"]
 
 
 async def test_history_api_pagination_uses_only_get():

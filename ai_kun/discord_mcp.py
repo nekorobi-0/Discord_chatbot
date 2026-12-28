@@ -30,19 +30,26 @@ from .tool_result import ToolResult
 
 logger = logging.getLogger(__name__)
 _ID = {"type": "string", "pattern": "^[0-9]{5,25}$"}
+_KEYWORD = {"type": "string", "minLength": 1, "maxLength": 100}
 _MAX_RESULT_CHARS = 24_000
 DISCORD_TOOLS = [
     Tool(
         name=KEYWORD_TOOL,
-        description="サーバーの過去ログ全体をキーワード検索し、ヒットした発言と前後の文脈を返す。チャンネル指定は任意。",
+        description=(
+            "サーバーの過去ログ全体をキーワード検索し、ヒット前後の発言も返す。"
+            "単語や連続したフレーズはquery、複数語はkeywordsとoperator（and/or、既定and）を使う。"
+            "andは順番を問わず同じ発言に全語、orは同じ発言にいずれか一語。"
+        ),
         inputSchema={
             "type": "object",
             "properties": {
                 "channel_id": _ID,
-                "query": {"type": "string", "minLength": 1, "maxLength": 100},
+                "query": _KEYWORD,
+                "keywords": {"type": "array", "items": _KEYWORD, "minItems": 1, "maxItems": 5},
+                "operator": {"type": "string", "enum": ["and", "or"], "default": "and"},
                 "before_message_id": _ID,
             },
-            "required": ["query"],
+            "oneOf": [{"required": ["query"]}, {"required": ["keywords"]}],
             "additionalProperties": False,
         },
     ),
@@ -160,6 +167,27 @@ def snowflake(value) -> str:
 
 def normalized_keyword(value):
     return unicodedata.normalize("NFKC", value).casefold()
+
+
+def keyword_arguments(arguments):
+    if ("query" in arguments) == ("keywords" in arguments):
+        raise InvalidInputError("queryかkeywordsのどちらか一方を指定してください。")
+    values = [arguments["query"]] if "query" in arguments else arguments["keywords"]
+    if not isinstance(values, list) or not 1 <= len(values) <= 5:
+        raise InvalidInputError("検索語は1〜5個で指定してください。")
+    if any(not isinstance(value, str) or not 1 <= len(value.strip()) <= 100 for value in values):
+        raise InvalidInputError("検索語は1語につき1〜100文字で指定してください。")
+    operator = arguments.get("operator", "and")
+    if operator not in ("and", "or"):
+        raise InvalidInputError("operatorはandまたはorで指定してください。")
+    terms = {normalized_keyword(value.strip()): value.strip() for value in values}
+    return terms, operator
+
+
+def keyword_matches(item, terms, operator):
+    content = normalized_keyword(str(item.get("content") or ""))
+    checks = (term in content for term in terms)
+    return all(checks) if operator == "and" else any(checks)
 
 
 def human_message(item):
@@ -461,56 +489,60 @@ class DiscordReader:
             }
 
     async def search_messages(self, arguments):
-        query = arguments.get("query")
-        if not isinstance(query, str) or not 1 <= len(query.strip()) <= 100:
-            raise InvalidInputError("検索語は1〜100文字で指定してください。")
-        query = query.strip()
+        terms, operator = keyword_arguments(arguments)
         scope = keyword_scope.get()
         visible, current_channel = scope if scope else (None, None)
         channel_id = snowflake(arguments["channel_id"]) if "channel_id" in arguments else None
         before = snowflake(arguments["before_message_id"]) if "before_message_id" in arguments else None
         if channel_id and visible and not await visible(channel_id):
             raise InvalidInputError("この返信先では指定チャンネルのログを参照できません。")
-        params = {"content": query, "limit": 25, "sort_by": "timestamp", "sort_order": "desc"}
+        params = {"limit": 25, "sort_by": "timestamp", "sort_order": "desc"}
         if channel_id:
             params["channel_id"] = channel_id
         if before:
             params["max_id"] = before
         if scope:
             params["include_nsfw"] = "true"
-        needle = normalized_keyword(query)
-        hits = {}
-        index_ready = False
         async with self.connection() as api:
-            try:
-                for offset in range(0, 200, 25):
-                    data = await api.get(
-                        f"guilds/{self.settings.guild_id}/messages/search", params={**params, "offset": offset}
-                    )
-                    groups = data.get("messages")
-                    index_ready = isinstance(groups, list) and not data.get("doing_deep_historical_index")
-                    if not isinstance(groups, list):
-                        break
-                    for group in groups:
-                        for row in group if isinstance(group, list) else [group]:
-                            target = snowflake(str(row.get("channel_id", "")))
-                            if (
-                                (channel_id and target != channel_id)
-                                or needle not in normalized_keyword(str(row.get("content") or ""))
-                                or (visible and not await visible(target))
-                            ):
-                                continue
-                            hits[row["id"]] = (row, target)
+            async def indexed_matches(query):
+                hits = {}
+                index_ready = False
+                try:
+                    for offset in range(0, 200, 25):
+                        data = await api.get(
+                            f"guilds/{self.settings.guild_id}/messages/search",
+                            params={**params, "content": query, "offset": offset},
+                        )
+                        groups = data.get("messages")
+                        index_ready = isinstance(groups, list) and not data.get("doing_deep_historical_index")
+                        if not isinstance(groups, list):
+                            break
+                        for group in groups:
+                            for row in group if isinstance(group, list) else [group]:
+                                target = snowflake(str(row.get("channel_id", "")))
+                                if (
+                                    (channel_id and target != channel_id)
+                                    or not keyword_matches(row, terms, operator)
+                                    or (visible and not await visible(target))
+                                ):
+                                    continue
+                                hits[row["id"]] = (row, target)
+                                if len(hits) == 4:
+                                    break
                             if len(hits) == 4:
                                 break
-                        if len(hits) == 4:
+                        if len(hits) == 4 or not groups or offset + 25 >= data.get("total_results", 0):
                             break
-                    if len(hits) == 4 or not groups or offset + 25 >= data.get("total_results", 0):
-                        break
-                else:
+                    else:
+                        index_ready = False
+                except AIKunError:
                     index_ready = False
-            except AIKunError:
-                index_ready = False
+                return hits, index_ready
+
+            results = await asyncio.gather(*(indexed_matches(term) for term in terms.values()))
+            indexed = {message_id: row for hits, _ in results for message_id, row in hits.items()}
+            latest = sorted(indexed, key=int, reverse=True)[:4]
+            index_ready = all(ready for _, ready in results)
 
             async def with_context(row, target):
                 try:
@@ -525,18 +557,15 @@ class DiscordReader:
                     ],
                 }
 
-            matches = await asyncio.gather(*(with_context(*hit) for hit in hits.values()))
+            matches = await asyncio.gather(*(with_context(*indexed[message_id]) for message_id in latest))
         # Discord can take a moment to index new messages. Check the live channel as well.
         live_channel = channel_id or current_channel
         scanned = 0
         if live_channel and (not visible or await visible(live_channel)):
             try:
-                live = await self.search_recent_messages({
-                    "channel_id": live_channel, "query": query,
-                    **({"before_message_id": before} if before else {}),
-                })
+                live = await self.search_recent_messages({**arguments, "channel_id": live_channel})
                 scanned = live["scanned_count"]
-                matches.extend(match for match in live["matches"] if match["message"]["id"] not in hits)
+                matches.extend(match for match in live["matches"] if match["message"]["id"] not in indexed)
             except AIKunError:
                 pass
         matches.sort(key=lambda hit: int(hit["message"]["id"]), reverse=True)
@@ -544,18 +573,18 @@ class DiscordReader:
         for hit in matches[:4]:
             if len(json.dumps([*output, hit], ensure_ascii=False)) <= _MAX_RESULT_CHARS:
                 output.append(hit)
-        return {"archive_index_ready": index_ready, "live_scanned_count": scanned, "matches": output}
+        return {
+            "keywords": list(terms.values()), "operator": operator,
+            "archive_index_ready": index_ready, "live_scanned_count": scanned, "matches": output,
+        }
 
     async def search_recent_messages(self, arguments):
         channel_id = snowflake(arguments.get("channel_id"))
-        query = arguments.get("query")
-        if not isinstance(query, str) or not 1 <= len(query.strip()) <= 100:
-            raise InvalidInputError("検索語は1〜100文字で指定してください。")
+        terms, operator = keyword_arguments(arguments)
         scan_limit = arguments.get("scan_limit", 200)
         if type(scan_limit) is not int or not 1 <= scan_limit <= 300:
             raise InvalidInputError("検索範囲は1〜300件で指定してください。")
         before = snowflake(arguments["before_message_id"]) if "before_message_id" in arguments else None
-        needle = normalized_keyword(query.strip())
         rows = []
         async with self.connection() as api:
             await self.channel(api, channel_id)
@@ -569,7 +598,7 @@ class DiscordReader:
 
         matches = []
         for index, item in enumerate(rows):
-            if not human_message(item) or needle not in normalized_keyword(str(item.get("content") or "")):
+            if not human_message(item) or not keyword_matches(item, terms, operator):
                 continue
             if len(matches) < 4:
                 candidate = {
