@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import time
+import unicodedata
 from contextlib import asynccontextmanager
 from pathlib import PurePosixPath
 from urllib.parse import urlparse
@@ -17,6 +18,7 @@ from mcp.types import CallToolResult, ImageContent, TextContent, Tool, ToolAnnot
 
 from .config import DiscordSettings
 from .db import init_db
+from .discord_context import KEYWORD_TOOL
 from .discord_users import author_context, message_users, prepare_author_contexts, resolve_users, search_users
 from .emoji_images import load_emoji_parts
 from .errors import AIKunError, InvalidInputError
@@ -30,6 +32,21 @@ logger = logging.getLogger(__name__)
 _ID = {"type": "string", "pattern": "^[0-9]{5,25}$"}
 _MAX_RESULT_CHARS = 24_000
 DISCORD_TOOLS = [
+    Tool(
+        name=KEYWORD_TOOL,
+        description="直近の人間の発言をキーワードの部分一致で検索し、前後の発言も返す。固有名詞や略語の意味・用法を確認するときに使う。",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "channel_id": _ID,
+                "query": {"type": "string", "minLength": 1, "maxLength": 100},
+                "scan_limit": {"type": "integer", "minimum": 1, "maximum": 300, "default": 200},
+                "before_message_id": _ID,
+            },
+            "required": ["channel_id", "query"],
+            "additionalProperties": False,
+        },
+    ),
     Tool(
         name="discord_search_memory",
         description=(
@@ -307,6 +324,8 @@ class DiscordReader:
     async def read(self, name: str, arguments: dict) -> dict:
         if name not in {tool.name for tool in DISCORD_TOOLS}:
             raise InvalidInputError("このMCPはDiscordの読み取り専用です。その操作はありません。")
+        if name == KEYWORD_TOOL:
+            return await self.search_messages(arguments)
         if name == "discord_search_memory":
             query, top_k = arguments.get("query"), arguments.get("top_k", 5)
             if not isinstance(query, str) or not 1 <= len(query.strip()) <= 500:
@@ -422,6 +441,67 @@ class DiscordReader:
                 "next_before_message_id": min(ids, key=int) if ids else None,
                 "newest_message_id": max(ids, key=int) if ids else None,
             }
+
+    async def search_messages(self, arguments):
+        channel_id = snowflake(arguments.get("channel_id"))
+        query = arguments.get("query")
+        if not isinstance(query, str) or not 1 <= len(query.strip()) <= 100:
+            raise InvalidInputError("検索語は1〜100文字で指定してください。")
+        scan_limit = arguments.get("scan_limit", 200)
+        if type(scan_limit) is not int or not 1 <= scan_limit <= 300:
+            raise InvalidInputError("検索範囲は1〜300件で指定してください。")
+        before = snowflake(arguments["before_message_id"]) if "before_message_id" in arguments else None
+        needle = unicodedata.normalize("NFKC", query.strip()).casefold()
+        rows = []
+        async with self.connection() as api:
+            await self.channel(api, channel_id)
+            while len(rows) < scan_limit:
+                limit = min(100, scan_limit - len(rows))
+                page = await api.get(channel_id, messages=True, limit=limit, before=before)
+                rows.extend(page)
+                if len(page) < limit:
+                    break
+                before = snowflake(str(page[-1].get("id", "")))
+
+        def human(item):
+            author = item.get("author") or {}
+            return author.get("id") is not None and not author.get("bot") and not item.get("webhook_id")
+
+        def excerpt(item, size):
+            content = str(item.get("content") or "")
+            text = content[:size]
+            return {
+                "id": str(item["id"]),
+                "content": text,
+                "truncated": text != content,
+                "timestamp": item.get("timestamp"),
+                "author": author_context(item.get("author"), member=item.get("member")),
+            }
+
+        matches = []
+        hit_count = 0
+        for index, item in enumerate(rows):
+            if not human(item) or needle not in unicodedata.normalize("NFKC", str(item.get("content") or "")).casefold():
+                continue
+            hit_count += 1
+            if len(matches) < 4:
+                candidate = {
+                    "message": excerpt(item, 4000),
+                    "context": [
+                        excerpt(other, 300)
+                        for offset, other in enumerate(rows[max(0, index - 2) : index + 3], max(0, index - 2))
+                        if offset != index and human(other)
+                    ][::-1],
+                }
+                if len(json.dumps([*matches, candidate], ensure_ascii=False)) <= _MAX_RESULT_CHARS:
+                    matches.append(candidate)
+        return {
+            "channel_id": channel_id,
+            "scanned_count": len(rows),
+            "older_messages_possible": len(rows) == scan_limit,
+            "hit_count": hit_count,
+            "matches": matches,
+        }
 
 
 def create_server(reader: DiscordReader) -> Server:

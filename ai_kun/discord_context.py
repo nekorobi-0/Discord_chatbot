@@ -3,6 +3,8 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+KEYWORD_TOOL = "discord_search_messages"
+
 
 @dataclass(frozen=True)
 class DiscordImage:
@@ -23,3 +25,4 @@ class DiscordContext:
     stickers: tuple[Mapping[str, object], ...] = ()
     author: Mapping[str, object] | None = None
     workspace_inputs: tuple[str, ...] = ()
+    can_search_history: bool = False

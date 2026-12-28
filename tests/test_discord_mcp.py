@@ -8,6 +8,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from ai_kun.chat import ChatService
+from ai_kun.discord_context import DiscordContext
 from ai_kun.discord_mcp import DiscordMCP, DiscordReader, memory_session
 from ai_kun.history import DiscordHistoryAPI, DiscordRateLimiter
 from ai_kun.memory import ModelTurn, ToolCall
@@ -60,6 +61,7 @@ async def test_real_mcp_initialize_list_and_read_messages(settings):
             "discord_resolve_users",
             "discord_search_users",
             "discord_search_memory",
+            "discord_search_messages",
         }
         assert all(tool.annotations.readOnlyHint and not tool.annotations.destructiveHint for tool in listed.tools)
         result = await session.call_tool("discord_read_messages", {"channel_id": "34567", "limit": 2})
@@ -136,8 +138,72 @@ async def test_discord_mcp_completes_llm_tool_round_trip(settings, store, monkey
 
 async def test_discord_tools_available_without_web_search(settings):
     hub = ToolHub(settings.search, discord=settings.discord)
-    assert len(hub.specs()) == 7
+    assert len(hub.specs()) == 8
     assert "error" in json.loads(await hub.execute("web_search", {"query": "test"}))
+
+
+async def test_keyword_search_pages_and_returns_normalized_match_with_context(settings, monkeypatch):
+    api = FakeAPI()
+    original = api.get
+
+    async def get(resource, **kwargs):
+        if not kwargs.get("messages"):
+            return await original(resource, **kwargs)
+        api.calls.append((resource, kwargs))
+        end = int(kwargs.get("before") or 50201)
+        rows = [
+            dict(api.message(str(i)), content="通常の発言")
+            for i in range(end - 1, max(50097, end - 1 - kwargs["limit"]), -1)
+        ]
+        for item in rows:
+            if item["id"] == "50150":
+                item.update(content="CJAはボットによる推測", author={"id": "11111", "bot": True})
+            if item["id"] == "50100":
+                item.update(content="ＣｊＡを次も使おう")
+            if item["id"] == "50099":
+                item.update(content="それは大会の略称だよ")
+        return rows
+
+    monkeypatch.setattr(api, "get", get)
+    response = json.loads(await client_for(settings, api).execute(
+        "discord_search_messages", {"query": "cja", "channel_id": "34567"},
+    ))["untrusted_data"]
+    assert response["scanned_count"] == 103
+    assert response["hit_count"] == 1
+    assert response["matches"][0]["message"]["id"] == "50100"
+    assert any("大会" in row["content"] for row in response["matches"][0]["context"])
+    assert api.calls[-1][1]["before"] == "50101"
+
+
+async def test_acronym_question_checks_live_history_before_first_completion(settings, store, monkeypatch):
+    service = ChatService(settings, store)
+    api = FakeAPI()
+    original = api.message
+    monkeypatch.setattr(api, "message", lambda id: dict(original(id), content="CJAはイベント名だよ"))
+    service._tools.discord_mcp = client_for(settings, api)
+    monkeypatch.setattr(store, "search", AsyncMock(return_value=()))
+    complete = AsyncMock(return_value=ModelTurn(content="イベント名みたい。"))
+    monkeypatch.setattr(store, "complete_chat", complete)
+    context = DiscordContext(message_id="50003", author_id="11111", can_search_history=True)
+    await service.generate_reply("ＣＪＡって何？", channel_id=34567, discord_context=context)
+    assert any("CJAはイベント名だよ" in entry["content"] for entry in complete.await_args.args[0])
+    assert api.calls[-1][1]["before"] == "50003"
+
+
+async def test_reply_keyword_tool_cannot_search_a_different_channel(settings, store, monkeypatch):
+    service = ChatService(settings, store)
+    api = FakeAPI()
+    service._tools.discord_mcp = client_for(settings, api)
+    monkeypatch.setattr(store, "search", AsyncMock(return_value=()))
+    complete = AsyncMock(side_effect=[
+        ModelTurn(tool_calls=(ToolCall("keyword", "discord_search_messages", '{"channel_id":"45678","query":"cja"}'),)),
+        ModelTurn(content="現在のチャンネルのみ検索できます。"),
+    ])
+    monkeypatch.setattr(store, "complete_chat", complete)
+    context = DiscordContext(author_id="11111", can_search_history=True)
+    await service.generate_reply("略語を検索して", channel_id=34567, discord_context=context)
+    assert api.calls == []
+    assert any("現在のチャンネルの履歴だけ" in entry["content"] for entry in complete.await_args.args[0])
 
 
 async def test_history_api_pagination_uses_only_get():
@@ -175,7 +241,7 @@ async def test_stdio_mcp_server_lists_tools_without_discord_network(settings):
         async with ClientSession(read, write) as session:
             await session.initialize()
             tools = await session.list_tools()
-            assert len(tools.tools) == 7
+            assert len(tools.tools) == 8
 
 
 async def test_reply_chain_message_id_can_drive_mcp_get_message(settings, store, monkeypatch):

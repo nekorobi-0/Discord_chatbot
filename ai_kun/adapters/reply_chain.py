@@ -12,6 +12,16 @@ from .reply_images import load_reply_images
 logger = logging.getLogger(__name__)
 
 
+def can_search_history(channel, user) -> bool:
+    permissions_for = getattr(channel, "permissions_for", None)
+    if permissions_for is None or user is None:
+        return False
+    permissions = permissions_for(user)
+    return getattr(permissions, "view_channel", False) is True and (
+        getattr(permissions, "read_message_history", False) is True
+    )
+
+
 def reply_id(message) -> str | None:
     reference = getattr(message, "reference", None)
     if (
@@ -116,4 +126,5 @@ async def collect_reply_chain(message, first_target, first_stop_reason=None, *, 
         images=images,
         stickers=tuple(sticker_record(sticker) for sticker in getattr(message, "stickers", ())),
         author=author_context(getattr(message, "author", None)),
+        can_search_history=can_search_history(message.channel, getattr(message, "author", None)),
     )

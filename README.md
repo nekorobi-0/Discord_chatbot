@@ -171,6 +171,7 @@ BotのLLMは、必要に応じて次のMCPツールを呼び出せます。Web�
 | MCPツール | 読み取り対象 |
 | --- | --- |
 | `discord_search_memory` | 保存済みDiscord発言のRAG検索。`user_id`・`channel_id`で絞り込み、`top_k`で件数指定 |
+| `discord_search_messages` | 直近の発言のキーワード検索。既定200件・最大300件を読み、ヒット前後の発言も返す |
 | `discord_resolve_users` | キャッシュ済みのユーザーID→表示名（最大100件） |
 | `discord_search_users` | 名前→候補ユーザーのtop-k逆引き（最大20候補） |
 | `discord_list_channels` | 設定サーバーのチャンネル一覧。`offset` / `limit`でページング |
