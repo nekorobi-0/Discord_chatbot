@@ -17,6 +17,7 @@ AGENT = ("python3", "/opt/workspace-agent.py")
 LABEL = "ai-kun.workspace-project"
 OWNER = "ai-kun.workspace-owner"
 DISK_LAYOUT = "ai-kun.workspace-disk"
+DISK_VERSION = "ext4-v2"
 WORKSPACE_USER = "10001:10001"
 
 
@@ -120,7 +121,7 @@ class Worker:
 
     def current(self, info):
         return (
-            info["Config"]["Labels"].get(DISK_LAYOUT) == "ext4-v1"
+            info["Config"]["Labels"].get(DISK_LAYOUT) == DISK_VERSION
             and (not self.runtime or info["HostConfig"]["Runtime"] == self.runtime)
         )
 
@@ -129,12 +130,12 @@ class Worker:
         await docker(
             "run", "--detach", "--pull=never", "--name", name,
             "--label", f"{LABEL}={self.project}", "--label", f"{OWNER}={user}",
-            "--label", f"{DISK_LAYOUT}=ext4-v1", "--restart", "unless-stopped" if keepalive else "no",
+            "--label", f"{DISK_LAYOUT}={DISK_VERSION}", "--restart", "unless-stopped" if keepalive else "no",
             "--network=none", "--read-only", "--init", "--user=0:0",
             "--cap-drop=ALL", "--cap-add=SYS_ADMIN", "--cap-add=DAC_READ_SEARCH",
             "--security-opt=no-new-privileges", "--stop-timeout=20",
             "--cpus=2", "--memory=1g", "--memory-swap=1g", "--pids-limit=192",
-            "--log-driver=local", "--log-opt", "max-size=1m", "--log-opt", "max-file=1",
+            "--log-driver=local", "--log-opt", "max-size=1m", "--log-opt", "max-file=2",
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m,mode=1777",
             "--mount", f"type=volume,src={name}-disk,dst=/var/lib/workspace-disk",
             "--mount", f"type=volume,src={name},dst=/var/lib/workspace-legacy/files,readonly",

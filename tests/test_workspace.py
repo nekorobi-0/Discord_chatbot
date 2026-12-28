@@ -48,6 +48,7 @@ async def test_worker_provisions_distinct_volumes_and_disables_network(monkeypat
         assert "--network=none" in command
         assert "--read-only" in command
         assert "--cap-drop=ALL" in command
+        assert "max-file=2" in command
         assert command[-1] == "test-workspace:local"
     await worker.agent("12345", "list", {})
     args = docker.await_args.args
