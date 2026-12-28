@@ -81,12 +81,15 @@ def run_command(argv, cwd, seconds):
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-        deadline = time.monotonic() + seconds
+        deadline = time.monotonic() + seconds if seconds else None
         try:
             with process.stdout:
                 selector.register(process.stdout, selectors.EVENT_READ)
-                while time.monotonic() < deadline:
-                    if not selector.select(max(0, deadline - time.monotonic())):
+                while True:
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
+                        break
+                    if not selector.select(remaining):
                         break
                     chunk = os.read(process.stdout.fileno(), 8192)
                     if not chunk:
@@ -95,7 +98,8 @@ def run_command(argv, cwd, seconds):
                     truncated |= len(chunk) > available
                     output.extend(chunk[:available])
             try:
-                process.wait(timeout=max(0, deadline - time.monotonic()))
+                remaining = None if deadline is None else max(0, deadline - time.monotonic())
+                process.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
                 timed_out = True
         finally:

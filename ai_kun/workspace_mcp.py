@@ -40,8 +40,8 @@ TOOLS = (
         {"argv": ARGV, "cwd": PATH, "timeout": {"type": "integer", "minimum": 1, "maximum": 120}}, ("argv",),
     ),
     tool(
-        "workspace_start_job", "常駐を有効にしてバックグラウンド実行を開始し、ジョブIDを取得する。既定24時間。",
-        {"argv": ARGV, "cwd": PATH, "timeout": {"type": "integer", "minimum": 1, "maximum": 86400}}, ("argv",),
+        "workspace_start_job", "常駐を有効にしてバックグラウンド実行を開始する。timeout=0または省略で時間制限なし。",
+        {"argv": ARGV, "cwd": PATH, "timeout": {"type": "integer", "minimum": 0, "maximum": 86400}}, ("argv",),
     ),
     tool(
         "workspace_job_result", "本人のジョブの状態を調べ、終了後の出力を読む。",

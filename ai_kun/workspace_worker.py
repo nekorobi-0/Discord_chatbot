@@ -179,9 +179,10 @@ class Worker:
             ):
                 raise WorkspaceError("argv に実行ファイルと引数を指定してください。")
             maximum = 86400 if action == "start_job" else 120
-            seconds = options.get("timeout", maximum if action == "start_job" else 60)
-            if type(seconds) is not int or not 1 <= seconds <= maximum:
-                raise WorkspaceError(f"実行時間は1〜{maximum}秒で指定してください。")
+            minimum = 0 if action == "start_job" else 1
+            seconds = options.get("timeout", 0 if action == "start_job" else 60)
+            if type(seconds) is not int or not minimum <= seconds <= maximum:
+                raise WorkspaceError(f"実行時間は{minimum}〜{maximum}秒で指定してください。")
             options = {"argv": argv, "cwd": options.get("cwd", "."), "timeout": seconds}
         elif action == "job_result":
             if not re.fullmatch(r"[0-9a-f]{32}", options["job_id"]):
