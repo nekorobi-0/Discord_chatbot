@@ -61,6 +61,16 @@ async def test_commands_registered_and_disallowed_interaction(settings, store):
     await client.close()
 
 
+async def test_workspace_command_defers_publicly(settings, store, monkeypatch):
+    client = AIKunClient(settings, ChatService(settings, store))
+    run = AsyncMock()
+    monkeypatch.setattr(client, "_run", run)
+    interaction = SimpleNamespace(id=123, response=SimpleNamespace(defer=AsyncMock()))
+    await client.tree.get_command("workspace").callback(interaction, "確認")
+    interaction.response.defer.assert_awaited_once_with(thinking=True, ephemeral=False)
+    await client.close()
+
+
 @pytest.mark.parametrize(
     "bot,guild_id,channel_id,content",
     [

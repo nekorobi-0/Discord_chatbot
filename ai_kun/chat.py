@@ -362,7 +362,7 @@ class ChatService:
             await on_update(visible)
 
         workspace = None
-        if self.workspace and discord_context and discord_context.workspace_enabled and discord_context.author_id:
+        if self.workspace and discord_context and discord_context.author_id:
             workspace = WorkspaceMCP(self.workspace, discord_context.author_id)
             instructions = (
                 "workspace_* は今回の依頼者の隔離環境を操作する。明示された開発作業にだけ使う。"

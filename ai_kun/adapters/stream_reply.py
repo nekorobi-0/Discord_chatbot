@@ -10,7 +10,7 @@ import discord
 
 from ..code_output import CODE_TOKEN_LIMIT, PreparedReply, prepare_reply
 from ..request_diagnostics import phase
-from ..workspace_mcp import WorkspaceError, WorkspaceFile, safe_filename
+from ..workspace_mcp import WorkspaceError, WorkspaceFile, request_storage_warning, safe_filename
 
 logger = logging.getLogger("ai_kun.adapters.discord_bot")
 EDIT_INTERVAL_SECONDS = 2.0
@@ -116,7 +116,7 @@ class StreamReply:
             self.shown = text
         return success
 
-    async def finish(self, text: str, *, failed=False):
+    async def finish(self, text: str, *, failed=False, storage_notice=None):
         self._stop.set()
         if self._task is not None:
             # 編集のHTTP処理をキャンセルすると、送信済みIDを受け取れず重複投稿し得る。
@@ -152,7 +152,10 @@ class StreamReply:
                     notices.append(f"{filename} を作業領域から添付できませんでした。")
                     continue
             files.append(file)
-        chunks = self.split("\n\n".join((str(prepared), *dict.fromkeys(notices))))
+        warning = storage_notice or await request_storage_warning(self.workspace)
+        if warning:
+            notices.append(warning)
+        chunks = self.split("\n\n".join(filter(None, (str(prepared), *dict.fromkeys(notices)))))
         batches = [files[start : start + 10] for start in range(0, len(files), 10)]
         first_files = batches[0] if batches else ()
         phase("discord_send")

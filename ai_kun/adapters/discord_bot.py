@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import json
 import logging
 import time
 import uuid
@@ -15,6 +16,7 @@ from discord import app_commands
 from ..chat import ChatService, RetrievedItem
 from ..code_output import PreparedReply
 from ..config import Settings
+from ..db import data_dir
 from ..discord_context import DiscordContext
 from ..discord_users import author_context, public_user_names, remember_users, sdk_user
 from ..errors import AIKunError, InvalidInputError
@@ -27,7 +29,7 @@ from ..streaming import current_text_update
 from ..text_files import FILE_TOKEN_LIMIT
 from ..voice_transcript_stream import VoiceTranscriptStream
 from ..work_queue import WorkQueue
-from ..workspace_mcp import WorkspaceError, safe_filename
+from ..workspace_mcp import WorkspaceError, request_storage_warning, safe_filename, storage_warning, workspace_actions
 from .reply_chain import collect_reply_chain, resolve_reply
 from .stream_reply import StreamReply
 
@@ -99,6 +101,10 @@ class AIKunClient(discord.Client):
         self._history_tasks: set[asyncio.Task] = set()
         self._history_task_channels: dict[asyncio.Task, int] = {}
         self._history_loop_task: asyncio.Task | None = None
+        self._workspace_alert_task: asyncio.Task | None = None
+        self._workspace_alerts = {}
+        self._workspace_alert_path = None
+        self._workspace_alert_lock = asyncio.Lock()
         self._members_synced = False
         self.tree = RestrictedTree(self)
         self._register_commands()
@@ -107,6 +113,69 @@ class AIKunClient(discord.Client):
         client = getattr(self.service, "workspace", None)
         user_id = getattr(user, "id", None)
         return (client, str(user_id)) if client is not None and user_id is not None else None
+
+    @staticmethod
+    def _workspace_can_export(channel, user):
+        if channel is None or user is None:
+            return False
+        permissions = channel.permissions_for(user)
+        return permissions.view_channel and permissions.attach_files and (
+            permissions.send_messages_in_threads if isinstance(channel, discord.Thread) else permissions.send_messages
+        )
+
+    async def _watch_workspace(self, user, channel_id):
+        actions = workspace_actions.get()
+        if actions and user and channel_id and (str(user.id), "start_job") in actions:
+            self._workspace_alerts[str(user.id)] = (channel_id, False)
+            await self._save_workspace_alerts()
+
+    async def _save_workspace_alerts(self):
+        path = self._workspace_alert_path
+        if path is None:
+            return
+        async with self._workspace_alert_lock:
+            payload = json.dumps(self._workspace_alerts)
+
+            def save():
+                staged = path.with_suffix(".tmp")
+                staged.write_text(payload, encoding="utf-8")
+                staged.replace(path)
+
+            try:
+                await asyncio.to_thread(save)
+            except OSError:
+                logger.warning("workspace quota alert routing could not be saved")
+
+    async def _workspace_alert_loop(self):
+        while True:
+            await asyncio.sleep(30)
+            for user, entry in tuple(self._workspace_alerts.items()):
+                channel_id, warned = entry
+                channel = self.get_channel(channel_id)
+                if channel is None:
+                    continue
+                member = channel.guild.get_member(int(user))
+                if member is None or not channel.permissions_for(member).view_channel:
+                    self._workspace_alerts.pop(user, None)
+                    await self._save_workspace_alerts()
+                    continue
+                try:
+                    status = await self.service.workspace.request(user, "usage")
+                    if self._workspace_alerts.get(user) != entry:
+                        continue
+                    if not status["running"]:
+                        self._workspace_alerts.pop(user, None)
+                        await self._save_workspace_alerts()
+                        continue
+                    warning = storage_warning(status.get("storage"))
+                    if warning and not warned:
+                        name = discord.utils.escape_markdown(member.display_name)
+                        await channel.send(f"{name} さん: {warning}", allowed_mentions=discord.AllowedMentions.none())
+                    if self._workspace_alerts.get(user) == entry and bool(warning) != warned:
+                        self._workspace_alerts[user] = (channel_id, bool(warning))
+                        await self._save_workspace_alerts()
+                except (WorkspaceError, discord.HTTPException):
+                    continue
 
     async def _receive_file(self, workspace, request_id, attachment, *, data=None):
         if attachment.size > MAX_ATTACHMENT_BYTES:
@@ -137,6 +206,19 @@ class AIKunClient(discord.Client):
         )
         if self.settings.asr.enabled:
             asyncio.create_task(self._prepare_asr_model())
+        if getattr(self.service, "workspace", None):
+            self._workspace_alert_path = data_dir() / "workspace-alerts.json"
+            try:
+                saved = json.loads(await asyncio.to_thread(self._workspace_alert_path.read_text, encoding="utf-8"))
+                self._workspace_alerts = {
+                    user: (channel, warned) for user, (channel, warned) in saved.items()
+                    if user.isascii() and user.isdecimal() and type(channel) is int and type(warned) is bool
+                }
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, TypeError, AttributeError):
+                logger.warning("workspace quota alert routing could not be loaded")
+            self._workspace_alert_task = asyncio.create_task(self._workspace_alert_loop())
 
     async def _prepare_asr_model(self) -> None:
         try:
@@ -192,6 +274,7 @@ class AIKunClient(discord.Client):
         async def execute():
             token = current_trace.set(trace)
             update_token = current_text_update.set(publisher.update if publisher else None)
+            workspace_token = workspace_actions.set(set())
             if publisher:
                 publisher.start()
             phase("starting")
@@ -225,6 +308,7 @@ class AIKunClient(discord.Client):
                     await publisher.close()
                 current_text_update.reset(update_token)
                 current_trace.reset(token)
+                workspace_actions.reset(workspace_token)
 
         if not self.settings.llm.parallel_requests:
             return await self._response_queue.submit(execute)
@@ -307,6 +391,9 @@ class AIKunClient(discord.Client):
             return "処理に失敗しました。管理者に設定の確認をお願いしてください。"
 
     async def drain(self):
+        if self._workspace_alert_task is not None:
+            self._workspace_alert_task.cancel()
+            await asyncio.gather(self._workspace_alert_task, return_exceptions=True)
         if self._history_loop_task is not None:
             self._history_loop_task.cancel()
             await asyncio.gather(self._history_loop_task, return_exceptions=True)
@@ -343,13 +430,14 @@ class AIKunClient(discord.Client):
             code_token_limit=self.settings.operational.max_code_tokens,
             prose_limit=self.settings.operational.max_output_chars,
             workspace=self._workspace(getattr(interaction, "user", None)),
+            can_export=lambda: self._workspace_can_export(interaction.channel, interaction.user),
         )
         await self._run(operation, request_id=request_id, publisher=publisher)
 
     def _register_commands(self) -> None:
         @self.tree.command(name="ask", description="AIくんに質問する（会話は自動保存しません）")
-        @app_commands.describe(question="質問内容")
-        async def ask(interaction: discord.Interaction, question: str):
+        @app_commands.describe(question="質問内容", attachment="作業領域に取り込むファイル（任意）")
+        async def ask(interaction: discord.Interaction, question: str, attachment: discord.Attachment | None = None):
             async def operation():
                 user = getattr(interaction, "user", None)
                 if user is not None:
@@ -357,11 +445,18 @@ class AIKunClient(discord.Client):
                 context = (
                     DiscordContext(author_id=str(user.id), author=author_context(user)) if user is not None else None
                 )
+                if attachment is not None:
+                    session = self._workspace(user)
+                    if session is None:
+                        raise InvalidInputError("ワークスペースは現在利用できません。")
+                    _, path = await self._receive_file(session, f"interaction-{interaction.id}", attachment)
+                    context = replace(context, workspace_inputs=(path,))
                 answer = await self.service.generate_reply(
                     question,
                     channel_id=interaction.channel_id,
                     discord_context=context,
                 )
+                await self._watch_workspace(user, interaction.channel_id)
                 return PreparedReply(answer.content, files=getattr(answer, "files", ()))
 
             await self._answer(interaction, operation)
@@ -380,15 +475,15 @@ class AIKunClient(discord.Client):
                     _, path = await self._receive_file(session, f"interaction-{interaction.id}", attachment)
                     paths = (path,)
                 context = DiscordContext(
-                    author_id=session[1], author=author_context(interaction.user),
-                    workspace_enabled=True, workspace_inputs=paths,
+                    author_id=session[1], author=author_context(interaction.user), workspace_inputs=paths,
                 )
                 answer = await self.service.generate_reply(
                     request, channel_id=interaction.channel_id, discord_context=context,
                 )
+                await self._watch_workspace(interaction.user, interaction.channel_id)
                 return PreparedReply(answer.content, files=answer.files)
 
-            await self._answer(interaction, operation, ephemeral=True)
+            await self._answer(interaction, operation)
 
         @self.tree.command(name="search_memory", description="保存記憶を検索して管理者にだけ表示する")
         @app_commands.default_permissions(manage_guild=True)
@@ -426,11 +521,13 @@ class AIKunClient(discord.Client):
         @app_commands.checks.has_permissions(manage_guild=True)
         async def ingest(interaction: discord.Interaction, file: discord.Attachment):
             async def operation():
-                if file.size > MAX_ATTACHMENT_BYTES:
-                    raise InvalidInputError("添付は8 MiBまでです。")
+                data, _ = await self._receive_file(
+                    self._workspace(getattr(interaction, "user", None)),
+                    f"interaction-{getattr(interaction, 'id', 'unknown')}", file,
+                )
                 result = await self.service.ingest_document(
                     file.filename,
-                    await file.read(),
+                    data,
                     channel_id=interaction.channel_id,
                     content_type=getattr(file, "content_type", None),
                 )
@@ -659,7 +756,6 @@ class AIKunClient(discord.Client):
         target_text = str(getattr(reply_target, "content", "") or "")
         refresh_reply = is_bot_reply and (target_text.startswith("考え中…") or target_text.endswith("\n…（生成中）"))
         prefixes = (f"<@{self.user.id}>", f"<@!{self.user.id}>") if self.user else ()
-        requested = True
         if content == "!ai" or content.startswith("!ai "):
             content = content[3:].strip()
         elif content.startswith(prefixes):
@@ -668,7 +764,6 @@ class AIKunClient(discord.Client):
         elif is_bot_reply:
             pass
         else:
-            requested = False
             if not any(
                 is_document_trigger(attachment.filename, getattr(attachment, "content_type", None))
                 for attachment in message.attachments
@@ -677,13 +772,6 @@ class AIKunClient(discord.Client):
 
         request_id = str(getattr(message, "id", uuid.uuid4().hex[:12]))
         workspace = self._workspace(message.author)
-
-        def can_export():
-            permissions = message.channel.permissions_for(message.author)
-            return permissions.view_channel and permissions.attach_files and (
-                permissions.send_messages_in_threads if isinstance(message.channel, discord.Thread)
-                else permissions.send_messages
-            )
 
         async def operation():
             # キュー待機中はtypingを維持しない。typing APIの停止も推論を妨げない。
@@ -703,24 +791,26 @@ class AIKunClient(discord.Client):
                     return data
 
                 can_import = False
-                if requested and workspace and target is not None:
+                if workspace and target is not None:
                     permissions = message.channel.permissions_for(message.author)
                     can_import = permissions.view_channel and permissions.read_message_history
                 context = await collect_reply_chain(
                     message, target, stop, **({"stage_image": stage_reply_image} if can_import else {})
                 )
-                if requested and workspace:
+                if workspace:
                     if can_import:
                         for attachment in getattr(target, "attachments", ()):
                             if attachment.id not in staged and attachment.size <= MAX_ATTACHMENT_BYTES:
                                 _, path = await self._receive_file(workspace, request_id, attachment)
                                 paths.append(path)
-                    context = replace(context, workspace_enabled=True, workspace_inputs=tuple(paths))
+                    context = replace(context, workspace_inputs=tuple(paths))
                 phase("attachments")
-                return await self._process_attachments(
+                reply = await self._process_attachments(
                     content, message.attachments, message.channel.id, discord_context=context,
                     workspace=workspace, request_id=request_id,
                 )
+                await self._watch_workspace(message.author, message.channel.id)
+                return reply
 
         async def send(text, *, files=None):
             return await message.reply(
@@ -737,7 +827,7 @@ class AIKunClient(discord.Client):
             code_token_limit=self.settings.operational.max_code_tokens,
             prose_limit=self.settings.operational.max_output_chars,
             workspace=workspace,
-            can_export=can_export,
+            can_export=lambda: self._workspace_can_export(message.channel, message.author),
         )
         await self._run(operation, request_id=request_id, publisher=publisher)
 
@@ -762,12 +852,37 @@ class AIKunClient(discord.Client):
                         phase("reply_chain")
                         target, stop = await resolve_reply(message, message.channel, guild.id)
                         context = await collect_reply_chain(message, target, stop)
+                        workspace = self._workspace(message.author)
+                        if workspace:
+                            paths = []
+                            for attachment in message.attachments:
+                                _, path = await self._receive_file(workspace, str(message.id), attachment)
+                                paths.append(path)
+                            context = replace(context, workspace_inputs=tuple(paths))
                         phase("attachments")
                         answer = await self.service.generate_reply(
                             prompt,
                             channel_id=message.channel.id,
                             discord_context=context,
                         )
+                        await self._watch_workspace(message.author, message.channel.id)
+                        files = getattr(answer, "files", ())
+                        warning = await request_storage_warning(workspace)
+                        if workspace and (files or warning):
+                            async def send(text, *, files=None):
+                                return await message.reply(
+                                    text, files=files or [], mention_author=False,
+                                    allowed_mentions=discord.AllowedMentions.none(),
+                                )
+
+                            publisher = StreamReply(
+                                send, split_message, request_id=str(message.id), workspace=workspace,
+                                can_export=lambda: self._workspace_can_export(message.channel, message.author),
+                            )
+                            await publisher.finish(
+                                PreparedReply("ワークスペースの成果物です。" if files else "", files=files),
+                                storage_notice=warning,
+                            )
                         return answer.content
 
                 text = str(await self._run(operation, request_id=str(message.id))).strip()
@@ -835,7 +950,7 @@ class AIKunClient(discord.Client):
             or discord_context.messages
             or discord_context.stop_reason
             or discord_context.stickers
-            or discord_context.workspace_enabled
+            or workspace
         ):
             reply_kwargs["discord_context"] = discord_context
         images = []
@@ -849,7 +964,7 @@ class AIKunClient(discord.Client):
                 raise InvalidInputError("添付ファイルは1つ8 MiBまでです。")
             kind = attachment_kind(attachment.filename, getattr(attachment, "content_type", None))
             if kind == "unsupported":
-                if not (workspace and discord_context and discord_context.workspace_enabled):
+                if not workspace:
                     raise InvalidInputError(
                         "この添付形式には対応していません。テキスト資料・画像・音声ファイルを送ってください。"
                     )
@@ -877,7 +992,7 @@ class AIKunClient(discord.Client):
                         content_type=getattr(attachment, "content_type", None),
                     )
                 except InvalidInputError:
-                    if not (kind == "unknown" and workspace and discord_context and discord_context.workspace_enabled):
+                    if not (kind == "unknown" and workspace):
                         raise
                 if document is not None:
                     tokens_remaining -= document.tokens
@@ -899,7 +1014,7 @@ class AIKunClient(discord.Client):
                 if document.truncated:
                     notices.append(f"{attachment.filename}: 先頭部分のみ参照しました（添付合計4,096トークン上限）。")
                 documents.append(RetrievedItem(label=label, text=document.text))
-        if paths and discord_context and discord_context.workspace_enabled:
+        if paths and discord_context and workspace:
             reply_kwargs["discord_context"] = replace(discord_context, workspace_inputs=tuple(paths))
         if not text.strip():
             if images:

@@ -16,6 +16,8 @@ SOCKET = Path("/run/ai-kun-workspace/worker.sock")
 AGENT = ("python3", "/opt/workspace-agent.py")
 LABEL = "ai-kun.workspace-project"
 OWNER = "ai-kun.workspace-owner"
+DISK_LAYOUT = "ai-kun.workspace-disk"
+WORKSPACE_USER = "10001:10001"
 
 
 class WorkspaceError(Exception):
@@ -97,31 +99,63 @@ class Worker:
         return output.decode().splitlines()
 
     async def ensure_running(self, user, info):
-        if info and info["State"]["Running"]:
-            if self.runtime and info["HostConfig"]["Runtime"] != self.runtime:
-                raise WorkspaceError("実行ランタイムが変更されています。環境を停止してから再度開いてください。")
+        name = self.name(user)
+        running = bool(info and info["State"]["Running"])
+        if running and self.current(info):
+            await self.wait_for_disk(name)
             return
         async with self.start_lock:
-            if len(await self.running()) >= self.maximum:
+            if not running and len(await self.running()) >= self.maximum:
                 raise WorkspaceError("稼働中のワークスペースが上限に達しています。")
-            name = self.name(user)
-            if info:
-                if not self.runtime or info["HostConfig"]["Runtime"] == self.runtime:
-                    await docker("start", name)
-                    return
-                await docker("rm", name)
-            await docker(
-                "run", "--detach", "--pull=never", "--name", name,
-                "--label", f"{LABEL}={self.project}", "--label", f"{OWNER}={user}",
-                "--network=none", "--read-only", "--init", "--user=10001:10001",
-                "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                "--cpus=2", "--memory=1g", "--memory-swap=1g", "--pids-limit=192",
-                "--ulimit", "fsize=268435456:268435456",
-                "--log-driver=none", "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m,mode=1777",
-                "--mount", f"type=volume,src={name},dst=/workspace",
-                *(("--runtime", self.runtime) if self.runtime else ()),
-                self.image,
-            )
+            if info and self.current(info):
+                await docker("start", name)
+            else:
+                keepalive = bool(info and info["HostConfig"]["RestartPolicy"]["Name"] == "unless-stopped")
+                if running:
+                    await docker("stop", "--time", "15", name)
+                if info:
+                    await docker("rm", name)
+                await self.create(user, name, keepalive)
+        await self.wait_for_disk(name)
+
+    def current(self, info):
+        return (
+            info["Config"]["Labels"].get(DISK_LAYOUT) == "ext4-v1"
+            and (not self.runtime or info["HostConfig"]["Runtime"] == self.runtime)
+        )
+
+    async def create(self, user, name, keepalive):
+        native_fuse = self.runtime in {"", "runc", "io.containerd.runc.v2"}
+        await docker(
+            "run", "--detach", "--pull=never", "--name", name,
+            "--label", f"{LABEL}={self.project}", "--label", f"{OWNER}={user}",
+            "--label", f"{DISK_LAYOUT}=ext4-v1", "--restart", "unless-stopped" if keepalive else "no",
+            "--network=none", "--read-only", "--init", "--user=0:0",
+            "--cap-drop=ALL", "--cap-add=SYS_ADMIN", "--cap-add=DAC_READ_SEARCH",
+            "--security-opt=no-new-privileges", "--stop-timeout=20",
+            "--cpus=2", "--memory=1g", "--memory-swap=1g", "--pids-limit=192",
+            "--log-driver=local", "--log-opt", "max-size=1m", "--log-opt", "max-file=1",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m,mode=1777",
+            "--mount", f"type=volume,src={name}-disk,dst=/var/lib/workspace-disk",
+            "--mount", f"type=volume,src={name},dst=/var/lib/workspace-legacy/files,readonly",
+            *(("--device=/dev/fuse",) if native_fuse else ()),
+            *(("--runtime", self.runtime) if self.runtime else ()),
+            self.image,
+        )
+
+    async def wait_for_disk(self, name):
+        try:
+            async with asyncio.timeout(60):
+                while await docker(
+                    "exec", "--user", WORKSPACE_USER, name, "test", "-f", "/tmp/.workspace-ready",
+                    allow_failure=True,
+                ) is None:
+                    state = await docker("inspect", "--format", "{{.State.Running}}", name)
+                    if state.strip() != b"true":
+                        raise WorkspaceError("容量制限付きディスクを起動できませんでした。")
+                    await asyncio.sleep(0.5)
+        except TimeoutError as exc:
+            raise WorkspaceError("ワークスペースのディスクを準備中です。少し待ってからお試しください。") from exc
 
     async def handle(self, request):
         user = request.match_info["user"]
@@ -150,7 +184,8 @@ class Worker:
     async def agent(self, user, action, options, *, data=None, detached=False, timeout=30):
         flags = ("--detach",) if detached else ("--interactive",) if data is not None else ()
         return await docker(
-            "exec", *flags, self.name(user), *AGENT, action, json.dumps(options),
+            "exec", *flags, "--user", WORKSPACE_USER, "--workdir", "/workspace",
+            self.name(user), *AGENT, action, json.dumps(options),
             data=data, timeout=timeout,
         )
 
@@ -158,14 +193,18 @@ class Worker:
         info = await self.inspect(user)
         running = bool(info and info["State"]["Running"])
         name = self.name(user)
-        if action == "status":
+        if action in {"status", "usage"}:
             policy = info["HostConfig"]["RestartPolicy"]["Name"] if info else ""
-            return {"created": bool(info), "running": running, "keepalive": policy == "unless-stopped"}
+            result = {"created": bool(info), "running": running, "keepalive": policy == "unless-stopped"}
+            if running and self.current(info):
+                await self.wait_for_disk(name)
+                result["storage"] = json.loads(await self.agent(user, "usage", {}))
+            return result
         if action == "stop" or (action == "keepalive" and not running and options["enabled"] is False):
             if info:
                 await docker("update", "--restart=no", name)
             if running:
-                await docker("stop", "--time", "2", name)
+                await docker("stop", "--time", "15", name)
             self.last_used.pop(user, None)
             return {"running": False}
         if action == "job_result" and not running:
@@ -226,7 +265,7 @@ class Worker:
                             info and info["State"]["Running"]
                             and info["HostConfig"]["RestartPolicy"]["Name"] != "unless-stopped"
                         ):
-                            await docker("stop", "--time", "2", name)
+                            await docker("stop", "--time", "15", name)
                             self.last_used.pop(user, None)
             except (OSError, TimeoutError, WorkspaceError):
                 continue

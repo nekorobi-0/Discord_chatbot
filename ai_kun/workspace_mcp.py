@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
@@ -14,6 +15,7 @@ from .mcp_session import memory_session
 
 REPLY_LIMIT = 24 * 1024 * 1024
 TEXT_LIMIT = 64 * 1024
+workspace_actions: ContextVar[set[tuple[str, str]] | None] = ContextVar("workspace_actions", default=None)
 PATH = {"type": "string", "maxLength": 512, "description": "/workspace からの相対パス"}
 ARGV = {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 64}
 
@@ -89,6 +91,9 @@ class WorkspaceClient:
         if not re.fullmatch(r"[1-9][0-9]{0,19}", user):
             raise WorkspaceError("Discordユーザーを確認できません。")
         options = options or {}
+        actions = workspace_actions.get()
+        if actions is not None and action not in {"usage", "start_job"}:
+            actions.add((user, action))
         request = {"json": options}
         if data is not None:
             request = {"content": data, "headers": {"X-Workspace-Options": json.dumps(options)}}
@@ -97,6 +102,8 @@ class WorkspaceClient:
                 response = await client.post(f"http://workspace/{user}/{action}", **request)
             if response.is_error:
                 raise WorkspaceError(response.json().get("error", "ワークスペース操作に失敗しました。"))
+            if actions is not None and action == "start_job":
+                actions.add((user, action))
             return response.content if action == "read" else response.json()
         except (httpx.HTTPError, ValueError) as exc:
             raise WorkspaceError("ワークスペースに接続できませんでした。") from exc
@@ -107,6 +114,28 @@ class WorkspaceClient:
         if staged != data:
             raise WorkspaceError("受け渡し中にファイルが変更されました。")
         return staged
+
+    async def storage(self, user):
+        return (await self.request(user, "usage")).get("storage")
+
+
+def storage_warning(storage):
+    if storage and storage.get("warning"):
+        used = storage["used_bytes"] / 1_000_000_000
+        return f"⚠️ ワークスペースの使用量が80%に達しました（{used:.2f} GB / 5 GB）。"
+    return None
+
+
+async def request_storage_warning(workspace):
+    if workspace is not None:
+        client, user = workspace
+        actions = workspace_actions.get()
+        if actions and any(owner == user for owner, _ in actions):
+            try:
+                return storage_warning(await client.storage(user))
+            except WorkspaceError:
+                pass
+    return None
 
 
 class WorkspaceMCP:

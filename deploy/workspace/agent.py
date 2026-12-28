@@ -115,6 +115,12 @@ def run_command(argv, cwd, seconds):
 
 
 def execute(action, options):
+    if action == "usage":
+        stats = os.statvfs(WORKSPACE)
+        used = (stats.f_blocks - stats.f_bfree) * stats.f_frsize
+        limit = int(os.environ["WORKSPACE_DISK_BYTES"])
+        return {"used_bytes": used, "limit_bytes": limit, "warning": used * 5 >= limit * 4}
+
     path = options.get("path", ".")
     if action == "list":
         with directory(WORKSPACE, path_parts(path)) as fd:
