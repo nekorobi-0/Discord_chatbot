@@ -17,7 +17,7 @@ AGENT = ("python3", "/opt/workspace-agent.py")
 LABEL = "ai-kun.workspace-project"
 OWNER = "ai-kun.workspace-owner"
 DISK_LAYOUT = "ai-kun.workspace-disk"
-DISK_VERSION = "ext4-v2"
+DISK_VERSION = "ext4-v3"
 WORKSPACE_USER = "10001:10001"
 
 
@@ -136,7 +136,7 @@ class Worker:
             "--security-opt=no-new-privileges", "--stop-timeout=20",
             "--cpus=2", "--memory=1g", "--memory-swap=1g", "--pids-limit=192",
             "--log-driver=local", "--log-opt", "max-size=1m", "--log-opt", "max-file=2",
-            "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m,mode=1777",
+            "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=256m,mode=1777",
             "--mount", f"type=volume,src={name}-disk,dst=/var/lib/workspace-disk",
             "--mount", f"type=volume,src={name},dst=/var/lib/workspace-legacy/files,readonly",
             *(("--device=/dev/fuse",) if native_fuse else ()),

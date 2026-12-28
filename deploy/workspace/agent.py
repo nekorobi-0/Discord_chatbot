@@ -1,13 +1,16 @@
 """File and process operations executed inside a single user's container."""
 
+import errno
 import json
 import os
 import secrets
 import selectors
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import ExitStack, contextmanager, suppress
 
@@ -72,15 +75,32 @@ def run_command(argv, cwd, seconds):
     output = bytearray()
     truncated = False
     timed_out = False
-    with directory(WORKSPACE, path_parts(cwd)) as working_dir, selectors.DefaultSelector() as selector:
-        process = subprocess.Popen(
-            argv,
-            cwd=f"/proc/self/fd/{working_dir}",
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+    with ExitStack() as stack:
+        working_dir = stack.enter_context(directory(WORKSPACE, path_parts(cwd)))
+        selector = stack.enter_context(selectors.DefaultSelector())
+        config = {
+            "cwd": f"/proc/self/fd/{working_dir}",
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "start_new_session": True,
+        }
+        try:
+            process = subprocess.Popen(argv, **config)
+        except OSError as exc:
+            if exc.errno != errno.ENOSYS or "/" not in argv[0]:
+                raise
+            # gVisor cannot mmap executables on FUSE. Keep the original working directory and argv.
+            fd = os.open(argv[0], os.O_NONBLOCK, dir_fd=working_dir)
+            with os.fdopen(fd, "rb") as source:
+                if not stat.S_ISREG(os.fstat(fd).st_mode) or not os.access(f"/proc/self/fd/{fd}", os.X_OK):
+                    raise
+                temporary = stack.enter_context(tempfile.TemporaryDirectory(dir="/tmp"))
+                executable = os.path.join(temporary, "program")
+                with open(executable, "wb") as target:
+                    shutil.copyfileobj(source, target)
+            os.chmod(executable, 0o700)
+            process = subprocess.Popen(argv, executable=executable, **config)
         deadline = time.monotonic() + seconds if seconds else None
         try:
             with process.stdout:
