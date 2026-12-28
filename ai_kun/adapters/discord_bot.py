@@ -7,6 +7,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 import discord
 from discord import app_commands
@@ -26,6 +27,7 @@ from ..streaming import current_text_update
 from ..text_files import FILE_TOKEN_LIMIT
 from ..voice_transcript_stream import VoiceTranscriptStream
 from ..work_queue import WorkQueue
+from ..workspace_mcp import WorkspaceError, safe_filename
 from .reply_chain import collect_reply_chain, resolve_reply
 from .stream_reply import StreamReply
 
@@ -100,6 +102,28 @@ class AIKunClient(discord.Client):
         self._members_synced = False
         self.tree = RestrictedTree(self)
         self._register_commands()
+
+    def _workspace(self, user):
+        client = getattr(self.service, "workspace", None)
+        user_id = getattr(user, "id", None)
+        return (client, str(user_id)) if client is not None and user_id is not None else None
+
+    async def _receive_file(self, workspace, request_id, attachment, *, data=None):
+        if attachment.size > MAX_ATTACHMENT_BYTES:
+            raise InvalidInputError("添付ファイルは1つ8 MiBまでです。")
+        if data is None:
+            data = await attachment.read()
+        if len(data) > MAX_ATTACHMENT_BYTES:
+            raise InvalidInputError("添付ファイルは1つ8 MiBまでです。")
+        if not workspace:
+            return data, None
+        client, user = workspace
+        attachment_id = str(getattr(attachment, "id", None) or uuid.uuid4().hex)
+        path = f"inbox/{request_id}/{attachment_id}-{safe_filename(attachment.filename)}"
+        try:
+            return await client.transfer(user, path, data), path
+        except WorkspaceError as exc:
+            raise InvalidInputError(str(exc)) from exc
 
     async def setup_hook(self) -> None:
         guild = discord.Object(id=self.settings.discord.guild_id)
@@ -318,6 +342,7 @@ class AIKunClient(discord.Client):
             kind="followup",
             code_token_limit=self.settings.operational.max_code_tokens,
             prose_limit=self.settings.operational.max_output_chars,
+            workspace=self._workspace(getattr(interaction, "user", None)),
         )
         await self._run(operation, request_id=request_id, publisher=publisher)
 
@@ -340,6 +365,30 @@ class AIKunClient(discord.Client):
                 return PreparedReply(answer.content, files=getattr(answer, "files", ()))
 
             await self._answer(interaction, operation)
+
+        @self.tree.command(name="workspace", description="自分の開発環境でファイル操作やコード実行を依頼する")
+        @app_commands.describe(request="作業内容", attachment="作業領域に取り込むファイル（任意）")
+        async def workspace(
+            interaction: discord.Interaction, request: str, attachment: discord.Attachment | None = None
+        ):
+            async def operation():
+                session = self._workspace(interaction.user)
+                if session is None:
+                    raise InvalidInputError("ワークスペースは現在利用できません。")
+                paths = ()
+                if attachment is not None:
+                    _, path = await self._receive_file(session, f"interaction-{interaction.id}", attachment)
+                    paths = (path,)
+                context = DiscordContext(
+                    author_id=session[1], author=author_context(interaction.user),
+                    workspace_enabled=True, workspace_inputs=paths,
+                )
+                answer = await self.service.generate_reply(
+                    request, channel_id=interaction.channel_id, discord_context=context,
+                )
+                return PreparedReply(answer.content, files=answer.files)
+
+            await self._answer(interaction, operation, ephemeral=True)
 
         @self.tree.command(name="search_memory", description="保存記憶を検索して管理者にだけ表示する")
         @app_commands.default_permissions(manage_guild=True)
@@ -610,6 +659,7 @@ class AIKunClient(discord.Client):
         target_text = str(getattr(reply_target, "content", "") or "")
         refresh_reply = is_bot_reply and (target_text.startswith("考え中…") or target_text.endswith("\n…（生成中）"))
         prefixes = (f"<@{self.user.id}>", f"<@!{self.user.id}>") if self.user else ()
+        requested = True
         if content == "!ai" or content.startswith("!ai "):
             content = content[3:].strip()
         elif content.startswith(prefixes):
@@ -617,11 +667,23 @@ class AIKunClient(discord.Client):
                 content = content.removeprefix(prefix).strip()
         elif is_bot_reply:
             pass
-        elif not any(
-            is_document_trigger(attachment.filename, getattr(attachment, "content_type", None))
-            for attachment in message.attachments
-        ):
-            return
+        else:
+            requested = False
+            if not any(
+                is_document_trigger(attachment.filename, getattr(attachment, "content_type", None))
+                for attachment in message.attachments
+            ):
+                return
+
+        request_id = str(getattr(message, "id", uuid.uuid4().hex[:12]))
+        workspace = self._workspace(message.author)
+
+        def can_export():
+            permissions = message.channel.permissions_for(message.author)
+            return permissions.view_channel and permissions.attach_files and (
+                permissions.send_messages_in_threads if isinstance(message.channel, discord.Thread)
+                else permissions.send_messages
+            )
 
         async def operation():
             # キュー待機中はtypingを維持しない。typing APIの停止も推論を妨げない。
@@ -631,13 +693,34 @@ class AIKunClient(discord.Client):
                 if refresh_reply:
                     # 先行する生成の完了後に、途中表示への返信を最新の本文へ解決する。
                     target, stop = await resolve_reply(message, message.channel, message.guild.id, refresh=True)
-                context = await collect_reply_chain(message, target, stop)
+                paths = []
+                staged = set()
+
+                async def stage_reply_image(attachment, data):
+                    data, path = await self._receive_file(workspace, request_id, attachment, data=data)
+                    paths.append(path)
+                    staged.add(attachment.id)
+                    return data
+
+                can_import = False
+                if requested and workspace and target is not None:
+                    permissions = message.channel.permissions_for(message.author)
+                    can_import = permissions.view_channel and permissions.read_message_history
+                context = await collect_reply_chain(
+                    message, target, stop, **({"stage_image": stage_reply_image} if can_import else {})
+                )
+                if requested and workspace:
+                    if can_import:
+                        for attachment in getattr(target, "attachments", ()):
+                            if attachment.id not in staged and attachment.size <= MAX_ATTACHMENT_BYTES:
+                                _, path = await self._receive_file(workspace, request_id, attachment)
+                                paths.append(path)
+                    context = replace(context, workspace_enabled=True, workspace_inputs=tuple(paths))
                 phase("attachments")
                 return await self._process_attachments(
-                    content, message.attachments, message.channel.id, discord_context=context
+                    content, message.attachments, message.channel.id, discord_context=context,
+                    workspace=workspace, request_id=request_id,
                 )
-
-        request_id = str(getattr(message, "id", uuid.uuid4().hex[:12]))
 
         async def send(text, *, files=None):
             return await message.reply(
@@ -653,6 +736,8 @@ class AIKunClient(discord.Client):
             request_id=request_id,
             code_token_limit=self.settings.operational.max_code_tokens,
             prose_limit=self.settings.operational.max_output_chars,
+            workspace=workspace,
+            can_export=can_export,
         )
         await self._run(operation, request_id=request_id, publisher=publisher)
 
@@ -739,7 +824,8 @@ class AIKunClient(discord.Client):
                         logger.warning("VC TTS disconnect failed: %s", type(exc).__name__)
 
     async def _process_attachments(
-        self, content: str, attachments, channel_id: int, *, discord_context: DiscordContext | None = None
+        self, content: str, attachments, channel_id: int, *, discord_context: DiscordContext | None = None,
+        workspace=None, request_id=None,
     ) -> str:
         text = content
         documents = []
@@ -749,6 +835,7 @@ class AIKunClient(discord.Client):
             or discord_context.messages
             or discord_context.stop_reason
             or discord_context.stickers
+            or discord_context.workspace_enabled
         ):
             reply_kwargs["discord_context"] = discord_context
         images = []
@@ -762,30 +849,38 @@ class AIKunClient(discord.Client):
                 raise InvalidInputError("添付ファイルは1つ8 MiBまでです。")
             kind = attachment_kind(attachment.filename, getattr(attachment, "content_type", None))
             if kind == "unsupported":
-                raise InvalidInputError(
-                    "この添付形式には対応していません。テキスト資料・画像・音声ファイルを送ってください。"
-                )
+                if not (workspace and discord_context and discord_context.workspace_enabled):
+                    raise InvalidInputError(
+                        "この添付形式には対応していません。テキスト資料・画像・音声ファイルを送ってください。"
+                    )
+                kind = "binary"
             if kind == "audio":
                 audio_count += 1
             # 不明な形式は実データを検証し、読めるテキストだけを資料にする。
-            prepared.append((attachment, "document" if kind == "unknown" else kind))
+            prepared.append((attachment, kind))
         if audio_count > 1:
             raise InvalidInputError("音声ファイルは1つずつ送ってください。テキスト資料は複数添付できます。")
         loaded = []
-        documents_remaining = sum(kind == "document" for _, kind in prepared)
+        paths = list(discord_context.workspace_inputs) if discord_context else []
+        documents_remaining = sum(kind in {"document", "unknown"} for _, kind in prepared)
         for attachment, kind in prepared:
-            data = await attachment.read()
-            if len(data) > MAX_ATTACHMENT_BYTES:
-                raise InvalidInputError("添付ファイルは1つ8 MiBまでです。")
+            data, path = await self._receive_file(workspace, request_id, attachment)
+            if path:
+                paths.append(path)
             document = None
-            if kind == "document":
-                document = self.service.read_document(
-                    attachment.filename,
-                    data,
-                    token_limit=tokens_remaining // documents_remaining,
-                    content_type=getattr(attachment, "content_type", None),
-                )
-                tokens_remaining -= document.tokens
+            if kind in {"document", "unknown"}:
+                try:
+                    document = self.service.read_document(
+                        attachment.filename,
+                        data,
+                        token_limit=tokens_remaining // documents_remaining,
+                        content_type=getattr(attachment, "content_type", None),
+                    )
+                except InvalidInputError:
+                    if not (kind == "unknown" and workspace and discord_context and discord_context.workspace_enabled):
+                        raise
+                if document is not None:
+                    tokens_remaining -= document.tokens
                 documents_remaining -= 1
             loaded.append((attachment, kind, data, document))
         for attachment, kind, data, document in loaded:
@@ -794,7 +889,7 @@ class AIKunClient(discord.Client):
                 text = f"{text}\n{transcript}".strip()
             elif kind == "image":
                 images.append(image_data_url(data))
-            else:
+            elif document is not None:
                 label = f"attachment:{attachment.filename}"
                 if self.settings.memory.enabled:
                     result = await self.service.ingest_document(
@@ -804,11 +899,15 @@ class AIKunClient(discord.Client):
                 if document.truncated:
                     notices.append(f"{attachment.filename}: 先頭部分のみ参照しました（添付合計4,096トークン上限）。")
                 documents.append(RetrievedItem(label=label, text=document.text))
+        if paths and discord_context and discord_context.workspace_enabled:
+            reply_kwargs["discord_context"] = replace(discord_context, workspace_inputs=tuple(paths))
         if not text.strip():
             if images:
                 text = "添付画像の内容を説明してください。"
             elif documents:
                 text = "添付資料の要点を短くまとめてください。"
+            elif paths:
+                text = "添付ファイルを受け取ったことを伝え、必要な作業を聞いてください。"
             elif discord_context and discord_context.stickers:
                 text = "今回のスタンプの内容を説明してください。取得できなかった画像の内容は推測しないでください。"
             elif discord_context and discord_context.messages:

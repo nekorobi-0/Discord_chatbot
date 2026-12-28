@@ -47,10 +47,13 @@ async def test_commands_registered_and_disallowed_interaction(settings, store):
     client = AIKunClient(settings, ChatService(settings, store))
     assert {cmd.name for cmd in client.tree.get_commands()} == {
         "ask",
+        "workspace",
         "remember",
         "ingest",
         "forget",
         "search_memory",
+        "vc_stt_start",
+        "vc_stt_stop",
     }
     interaction = SimpleNamespace(guild_id=99999, channel_id=34567, response=SimpleNamespace(send_message=AsyncMock()))
     assert not await client.tree.interaction_check(interaction)

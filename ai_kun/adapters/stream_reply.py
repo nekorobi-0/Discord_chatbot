@@ -10,6 +10,7 @@ import discord
 
 from ..code_output import CODE_TOKEN_LIMIT, PreparedReply, prepare_reply
 from ..request_diagnostics import phase
+from ..workspace_mcp import WorkspaceError, WorkspaceFile, safe_filename
 
 logger = logging.getLogger("ai_kun.adapters.discord_bot")
 EDIT_INTERVAL_SECONDS = 2.0
@@ -18,7 +19,8 @@ DISCORD_IO_TIMEOUT_SECONDS = 30
 
 class StreamReply:
     def __init__(
-        self, send, split, *, request_id: str, kind="reply", code_token_limit=CODE_TOKEN_LIMIT, prose_limit=None
+        self, send, split, *, request_id: str, kind="reply", code_token_limit=CODE_TOKEN_LIMIT, prose_limit=None,
+        workspace=None, can_export=None,
     ):
         self.send = send
         self.split = split
@@ -26,6 +28,8 @@ class StreamReply:
         self.kind = kind
         self.code_token_limit = code_token_limit
         self.prose_limit = prose_limit
+        self.workspace = workspace
+        self.can_export = can_export
         self.latest = ""
         self.message = None
         self.shown = None
@@ -68,7 +72,13 @@ class StreamReply:
     async def _deliver(self, text, *, edit=False, files=()):
         verb = "edit" if edit else self.kind
         logger.info("Discord %s started: request=%s", verb, self.request_id)
-        uploads = [discord.File(io.BytesIO(file.content.encode("utf-8")), filename=file.filename) for file in files]
+        uploads = [
+            discord.File(
+                io.BytesIO(file.content if isinstance(file, WorkspaceFile) else file.content.encode("utf-8")),
+                filename=file.filename,
+            )
+            for file in files
+        ]
         try:
             async with asyncio.timeout(DISCORD_IO_TIMEOUT_SECONDS):
                 if edit:
@@ -124,8 +134,26 @@ class StreamReply:
             prepared = text
         else:
             prepared = await asyncio.to_thread(prepare_reply, str(text), code_token_limit=self.code_token_limit)
-        chunks = self.split(str(prepared))
-        batches = [prepared.files[start : start + 10] for start in range(0, len(prepared.files), 10)]
+        files = []
+        notices = []
+        for file in prepared.files:
+            if isinstance(file, WorkspaceFile):
+                if self.can_export is not None and not self.can_export():
+                    notices.append("ワークスペースの成果物を添付する権限がありません。")
+                    continue
+            elif self.workspace:
+                client, user = self.workspace
+                filename = safe_filename(file.filename)
+                path = f"outbox/{self.request_id}/{len(files) + 1}-{filename}"
+                try:
+                    content = await client.transfer(user, path, file.content.encode("utf-8"))
+                    file = WorkspaceFile(filename, content)
+                except WorkspaceError:
+                    notices.append(f"{filename} を作業領域から添付できませんでした。")
+                    continue
+            files.append(file)
+        chunks = self.split("\n\n".join((str(prepared), *dict.fromkeys(notices))))
+        batches = [files[start : start + 10] for start in range(0, len(files), 10)]
         first_files = batches[0] if batches else ()
         phase("discord_send")
         success = await self._render(chunks[0], files=first_files)
@@ -135,7 +163,7 @@ class StreamReply:
             success = await self._render(chunks[0], files=first_files)
         if success:
             for index in range(1, max(len(chunks), len(batches))):
-                chunk = chunks[index] if index < len(chunks) else f"コードファイル（続き {index + 1}）"
+                chunk = chunks[index] if index < len(chunks) else f"添付ファイル（続き {index + 1}）"
                 success, _ = await self._deliver(chunk, files=batches[index] if index < len(batches) else ())
                 if not success:
                     break

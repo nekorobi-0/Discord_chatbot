@@ -1,29 +1,64 @@
-x-runtime: &runtime
-  image: ai-kun-discord:local
-  build: .
-  env_file: .env
-  environment:
-    DATA_DIR: /app/data
-    ASR_MODEL_PATH: /app/data/asr-model
-    HTTP_HOST: 0.0.0.0
-    HTTP_ENABLED: "${HTTP_ENABLED:-true}"
-    HTTP_PORT: "8080"
-    # 同梱の埋め込みサーバーに合わせる（旧.envのgemma2/3072を上書き）。
-    EMBEDDING_BASE_URL: http://127.0.0.1:11434/v1
-    EMBEDDING_MODEL: embeddinggemma-2
-    EMBEDDING_DIMENSION: "768"
-  volumes:
-    - bot-data:/app/data
-  init: true
-  stop_grace_period: 30s
-
 services:
   bot:
-    <<: *runtime
+    image: ai-kun-discord:local
+    build: .
+    env_file: .env
+    environment:
+      DATA_DIR: /app/data
+      ASR_MODEL_PATH: /app/data/asr-model
+      HTTP_HOST: 0.0.0.0
+      HTTP_ENABLED: "${HTTP_ENABLED:-true}"
+      HTTP_PORT: "8080"
+      # 同梱の埋め込みサーバーに合わせる（旧.envのgemma2/3072を上書き）。
+      EMBEDDING_BASE_URL: http://127.0.0.1:11434/v1
+      EMBEDDING_MODEL: embeddinggemma-2
+      EMBEDDING_DIMENSION: "768"
+      WORKSPACE_SOCKET: /run/ai-kun-workspace/worker.sock
+    volumes:
+      - bot-data:/app/data
+      - workspace-socket:/run/ai-kun-workspace:ro
+    init: true
+    stop_grace_period: 30s
     network_mode: "service:embedding"
     depends_on:
       embedding:
         condition: service_healthy
+      workspace-worker:
+        condition: service_healthy
+    restart: unless-stopped
+
+  workspace-image:
+    image: ${COMPOSE_PROJECT_NAME:-ai-kun}-workspace:local
+    build:
+      context: .
+      dockerfile: deploy/workspace/Dockerfile
+    network_mode: none
+    command: ["true"]
+
+  workspace-worker:
+    build:
+      context: .
+      dockerfile: deploy/workspace/Worker.Dockerfile
+    environment:
+      WORKSPACE_IMAGE: ${COMPOSE_PROJECT_NAME:-ai-kun}-workspace:local
+      WORKSPACE_PROJECT: ${COMPOSE_PROJECT_NAME:-ai-kun}
+      WORKSPACE_RUNTIME: "${WORKSPACE_RUNTIME:-}"
+      WORKSPACE_MAX_RUNNING: "${WORKSPACE_MAX_RUNNING:-8}"
+      WORKSPACE_IDLE_SECONDS: "${WORKSPACE_IDLE_SECONDS:-600}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - workspace-socket:/run/ai-kun-workspace
+    network_mode: none
+    read_only: true
+    init: true
+    depends_on:
+      workspace-image:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.connect('/run/ai-kun-workspace/worker.sock')"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
     restart: unless-stopped
 
   # CPU専用。モデルはビルド時に取得し、実行時のダウンロードは不要。
@@ -66,6 +101,7 @@ services:
 
 volumes:
   bot-data:
+  workspace-socket:
 
 secrets:
   hf_env:

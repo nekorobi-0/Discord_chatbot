@@ -22,3 +22,5 @@ class DiscordContext:
     images: tuple[DiscordImage, ...] = ()
     stickers: tuple[Mapping[str, object], ...] = ()
     author: Mapping[str, object] | None = None
+    workspace_enabled: bool = False
+    workspace_inputs: tuple[str, ...] = ()

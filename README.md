@@ -325,6 +325,39 @@ VCのライブ文字起こしはSTTで処理・RAG登録された時点でSSE配
 
 ## Docker
 
+### ユーザー別の開発環境
+
+`docker compose up -d --build` で、Botと一緒に実行サービスと開発用イメージを用意します。
+Discordの `/workspace` で実行やファイル編集を依頼できます。任意の添付は本人の `inbox` に保存され、
+返信は本人だけに表示されます。Botを明示的に呼んだ通常のメッセージでは、同じMCPを使ってそのチャンネルへ返信できます。
+成果物は `outbox` に書き、`discord_attach_workspace_file` で現在の返信に添付します。
+
+| 言語 | MCPの `workspace_run` で指定できるコマンドの例 |
+| --- | --- |
+| Go | `go build -o outbox/app main.go`、`./outbox/app` |
+| C++ | `g++ -std=c++20 main.cpp -o outbox/app`、`./outbox/app` |
+| Java | `javac Main.java`、`java Main` |
+| Python | `python3 main.py` |
+
+LinuxのCPUアーキテクチャに合った実行ファイルも動かせます。受信ファイルには実行権限を付けずに保存するので、
+実行する場合はワークスペース内で `chmod +x` を使います。Go、JDK 21、Python 3.13、GCC/G++、Make、
+CMake、Ninja、Gitを同梱しています。外部ネットワークを遮断しているため、追加の依存はファイルとして取り込んでください。
+
+ユーザーIDごとにコンテナと名前付きボリュームが作られます。常駐を有効にするか、
+`workspace_start_job` でバックグラウンド実行すると、Botの返信や再起動から独立して動作します。
+ジョブの出力は `workspace_job_result` で取得できます。常駐を無効にした環境は既定で10分間操作がなければ停止します。
+コンテナの停止後もファイルは残ります。Dockerエンジンが再起動すると常駐コンテナは再起動しますが、実行中のジョブは再開されません。
+
+実行コンテナにはBotの設定やDockerソケットを渡さず、非root・読み取り専用ルート・ネットワークなしで起動します。
+標準のCompose起動ではDockerエンジンの既定ランタイムを使います。追加の隔離を使う場合は、
+ホスト側でgVisorを利用できるようにして `WORKSPACE_RUNTIME=runsc` を設定してください。
+containerdシムで導入した場合は `WORKSPACE_RUNTIME=io.containerd.runsc.v1` を指定できます。
+上限は稼働8環境、環境ごとに2 CPU・1 GiBメモリ・192プロセス、実行時の一時領域256 MiBです。
+`WORKSPACE_MAX_RUNNING` と `WORKSPACE_IDLE_SECONDS` で稼働数と待機時間を変えられます。
+永続ボリュームの合計容量はDockerホスト側で管理します。
+
+### 起動設定
+
 Docker Compose（BuildKit対応）が使える環境で、先に `.env` を設定してください。`HF_TOKEN` にHugging Faceのread権限のあるトークンを設定します。`EMBEDDING_MODEL=embeddinggemma-2` / `EMBEDDING_DIMENSION=768` を使用してください。
 
 ```bash

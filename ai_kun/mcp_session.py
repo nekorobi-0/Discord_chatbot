@@ -10,11 +10,11 @@ from mcp.shared.memory import create_client_server_memory_streams
 
 
 @asynccontextmanager
-async def memory_session(server: Server):
+async def memory_session(server: Server, timeout=60):
     async with create_client_server_memory_streams() as (client_streams, server_streams):
         task = asyncio.create_task(server.run(*server_streams, server.create_initialization_options()))
         try:
-            async with ClientSession(*client_streams, read_timeout_seconds=timedelta(seconds=60)) as session:
+            async with ClientSession(*client_streams, read_timeout_seconds=timedelta(seconds=timeout)) as session:
                 await session.initialize()
                 yield session
         finally:

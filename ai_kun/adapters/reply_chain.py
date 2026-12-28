@@ -82,7 +82,7 @@ def message_record(message, *, channel_id: int, guild_id: int) -> dict:
     }
 
 
-async def collect_reply_chain(message, first_target, first_stop_reason=None) -> DiscordContext:
+async def collect_reply_chain(message, first_target, first_stop_reason=None, *, stage_image=None) -> DiscordContext:
     message_id = str(message.id) if getattr(message, "id", None) is not None else None
     seen = {message_id} if message_id is not None else set()
     records = []
@@ -104,7 +104,9 @@ async def collect_reply_chain(message, first_target, first_stop_reason=None) -> 
             reason = "cycle"
             break
         target, reason = await resolve_reply(target, message.channel, message.guild.id)
-    images = await load_reply_images(targets, message.channel, message.guild.id)
+    images = await load_reply_images(
+        targets, message.channel, message.guild.id, **({"stage": stage_image} if stage_image else {})
+    )
     return DiscordContext(
         message_id=message_id,
         reply_to_message_id=reply_id(message),

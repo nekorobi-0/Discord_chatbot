@@ -20,7 +20,7 @@ MAX_REPLY_IMAGE_BYTES = 24 * 1024 * 1024
 IMAGE_TIMEOUT_SECONDS = 10
 
 
-async def load_reply_images(targets, channel, guild_id) -> tuple[DiscordImage, ...]:
+async def load_reply_images(targets, channel, guild_id, *, stage=None) -> tuple[DiscordImage, ...]:
     selected = []
     seen = set()
     for target, record in targets:
@@ -98,6 +98,8 @@ async def load_reply_images(targets, channel, guild_id) -> tuple[DiscordImage, .
             metadata["image_status"] = "omitted: total image size limit"
             continue
         try:
+            if stage is not None:
+                data = await stage(attachment, data)
             uri = image_data_url(data)
         except InvalidInputError:
             metadata["image_status"] = "unavailable: image format"
